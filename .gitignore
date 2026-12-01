@@ -13,6 +13,7 @@ pdfFiles/**/*.PDF
 !pdfFiles/.gitkeep
 
 # Generated datasets & trained model weights (generated locally via pipeline)
+.parse_cache.json
 search_corpus_dataset/
 tokenized_pdf_dataset/
 bert-sentence-transformer/

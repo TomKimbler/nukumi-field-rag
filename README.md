@@ -58,8 +58,12 @@ ollama pull gemma4:e2b
 With your virtual environment active (`source .venv/bin/activate`), run the 3-step data & training pipeline once:
 
 ```bash
-# Step 4a: Extract and clean paragraphs (with file_name & page metadata) from pdfFiles/
-python src/optiDataset.py
+# Step 4a: Extract and clean chunks (with category, file_name & page metadata) from pdfFiles/
+# Uses Docling (if installed) for Markdown table preservation, with automatic pypdf fallback,
+# and caches parsed files in .parse_cache.json so future additions run in seconds.
+python src/optiDataset.py                 # auto (docling if installed, else pypdf)
+# python src/optiDataset.py --backend pypdf  # force lightweight pypdf extractor
+# python src/optiDataset.py --ocr            # enable Docling OCR for scanned PDFs
 
 # Step 4b: Generate synthetic domain questions paired with manual paragraphs (~10-15 mins)
 python src/generate_queries.py
@@ -167,10 +171,33 @@ As technicians use the Mobile PWA or CLI in the field:
 
 ## Citations & Attribution
 
-This project builds upon **ModernBERT** (developed by Answer.AI, LightOn, and contributors under the Apache 2.0 License) and **Sentence-Transformers**.
+This project builds upon **ModernBERT** (Answer.AI, LightOn, and contributors — Apache 2.0), **GTE-ModernBERT** (Alibaba-NLP — Apache 2.0), **Sentence-Transformers** (Apache 2.0), and **Docling** (IBM Research — MIT), as well as the open-source ecosystem including **Ollama** (MIT), **Gemma**, **PyTorch** (BSD-3), **Hugging Face Transformers & Datasets** (Apache 2.0), and **pypdf** (BSD-3).
 
 ### Development & Tooling
 Nukumi is an independent open-source project conceived, directed, and field-tested by Thomas Kimbler. Portions of the codebase implementation, refactoring, and code review were built with the assistance of Google Antigravity (Gemini). This project is not affiliated with or endorsed by Google.
+
+### Docling
+```bibtex
+@article{auer2024docling,
+      title={Docling Technical Report},
+      author={Christoph Auer and Maksym Lysak and Ahmed Nassar and Michele Dolfi and Nikolaos Livathinos and Panos Vagenas and Cesar Berrospi Ramis and Matteo Omenetti and Fabian Lindlbauer and Kasper Dinkla and Lokesh Mishra and Yusik Kim and Shubham Gupta and Rafael Teixeira de Lima and Valéry Weber and Lucas Morin and Ingmar Meijer and Viktor Kuropiatnyk and Peter W. J. Staar},
+      year={2024},
+      eprint={2408.09869},
+      archivePrefix={arXiv},
+      primaryClass={cs.CL},
+      url={https://arxiv.org/abs/2408.09869},
+}
+```
+
+### GTE-ModernBERT (`Alibaba-NLP/gte-modernbert-base`)
+```bibtex
+@inproceedings{zhang2024mgte,
+      title={mGTE: Generalized Long-Context Text Representation and Reranking Models for Multilingual Text Retrieval},
+      author={Xin Zhang and Yanzhao Zhang and Dingkun Long and Wen Xie and Ziqi Dai and Jialong Tang and Huan Lin and Baosong Yang and Pengjun Xie and Fei Huang and others},
+      booktitle={Proceedings of the 2024 Conference on Empirical Methods in Natural Language Processing (EMNLP)},
+      year={2024},
+}
+```
 
 ### ModernBERT
 ```bibtex
