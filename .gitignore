@@ -27,3 +27,5 @@ src/checkpoints/
 .venv/
 __pycache__/
 *.pyc
+nukumi.code-workspace
+
