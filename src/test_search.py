@@ -9,15 +9,18 @@ import hashlib
 import math
 import os
 import re
+import threading
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 import torch
 from datasets import Dataset, load_from_disk
 from sentence_transformers import SentenceTransformer, util
 from optiDataset import (
     build_active_pdf_category_map,
+    build_active_rel_path_category_map,
     format_context_text,
     generate_corpus_paragraphs,
-    iter_active_pdf_files,
+    iter_active_manual_files,
 )
 
 # 1. Configuration & Paths
@@ -131,12 +134,17 @@ def hybrid_search(
     bm25_index: BM25Index,
     top_k: int = 3,
     candidate_pool: int = 50,
+    encode_lock: threading.Lock | None = None,
 ) -> list[dict]:
     """
     Combine ModernBERT dense semantic search and BM25 lexical search using
     Reciprocal Rank Fusion (RRF).
     """
-    query_embedding = model.encode(query, convert_to_tensor=True, normalize_embeddings=True)
+    if encode_lock is not None:
+        with encode_lock:
+            query_embedding = model.encode(query, convert_to_tensor=True, normalize_embeddings=True)
+    else:
+        query_embedding = model.encode(query, convert_to_tensor=True, normalize_embeddings=True)
     semantic_hits = util.semantic_search(
         query_embedding, paragraph_embeddings, top_k=candidate_pool
     )[0]
@@ -206,16 +214,22 @@ EMBEDDING_CACHE_VERSION = 2
 def resolve_corpus_categories(
     file_names: list[str],
     dataset_categories: list[str] | None = None,
+    rel_paths: list[str] | None = None,
 ) -> list[str]:
     """
     Resolve each chunk's category breadcrumb, preferring the live `pdfFiles/` subfolder
-    structure so reorganizing PDFs into folders takes effect immediately on startup.
+    structure (keyed by `rel_path` first to avoid filename collisions, then `file_name`)
+    so reorganizing manuals into folders takes effect immediately on startup.
     """
-    live_map = build_active_pdf_category_map(pdf_dir) if os.path.exists(pdf_dir) else {}
+    live_rel_map = build_active_rel_path_category_map(pdf_dir) if os.path.exists(pdf_dir) else {}
+    live_name_map = build_active_pdf_category_map(pdf_dir) if os.path.exists(pdf_dir) else {}
     resolved: list[str] = []
     for i, fname in enumerate(file_names):
-        if fname in live_map:
-            resolved.append(live_map[fname])
+        rel = rel_paths[i] if (rel_paths and i < len(rel_paths)) else ""
+        if rel and rel in live_rel_map:
+            resolved.append(live_rel_map[rel])
+        elif fname in live_name_map:
+            resolved.append(live_name_map[fname])
         elif dataset_categories and i < len(dataset_categories):
             resolved.append(dataset_categories[i] or "")
         else:
@@ -290,28 +304,44 @@ def filter_active_corpus(
     pages: list[int],
     paragraph_embeddings: torch.Tensor,
     categories: list[str] | None = None,
-) -> tuple[list[str], list[str], list[int], torch.Tensor, list[str]]:
+    rel_paths: list[str] | None = None,
+) -> tuple[list[str], list[str], list[int], torch.Tensor, list[str], list[str]]:
     """
-    Live subfolder exclusion filter: if `pdfFiles/` exists, check which PDFs are currently
-    active (not inside an `ignore_` or `exclude_` folder or prefixed with `ignore_`/`exclude_`).
-    Any excluded PDFs are masked out in memory without invalidating `corpus_embeddings.pt`.
+    Live subfolder exclusion filter: if `pdfFiles/` exists, check which manuals are currently
+    active across all supported formats (not inside an `ignore_`/`exclude_` folder or prefixed
+    with `ignore_`/`exclude_`). Prefers `rel_path` matching to prevent collisions when two
+    subfolders contain identically named manuals.
+    Any excluded manuals are masked out in memory without invalidating `corpus_embeddings.pt`.
     """
-    cats = categories if categories is not None else resolve_corpus_categories(file_names)
+    rpaths = rel_paths if rel_paths is not None else list(file_names)
+    cats = categories if categories is not None else resolve_corpus_categories(file_names, rel_paths=rpaths)
     if not os.path.exists(pdf_dir):
-        return paragraphs, file_names, pages, paragraph_embeddings, cats
+        return paragraphs, file_names, pages, paragraph_embeddings, cats, rpaths
 
-    active_pdfs = iter_active_pdf_files(pdf_dir)
-    if not active_pdfs:
-        return paragraphs, file_names, pages, paragraph_embeddings, cats
+    active_manuals = iter_active_manual_files(pdf_dir)
+    if not active_manuals:
+        return paragraphs, file_names, pages, paragraph_embeddings, cats, rpaths
 
-    active_names = {fname for fname, _ in active_pdfs}
-    keep_indices = [i for i, fname in enumerate(file_names) if fname in active_names]
+    active_rel_paths = {
+        os.path.relpath(fpath, pdf_dir).replace("\\", "/") for _fname, fpath in active_manuals
+    }
+    active_names = {fname for fname, _fpath in active_manuals}
+
+    keep_indices = []
+    for i, fname in enumerate(file_names):
+        rel = rpaths[i] if i < len(rpaths) else ""
+        if rel and "/" in rel:
+            if rel in active_rel_paths:
+                keep_indices.append(i)
+        elif fname in active_names:
+            keep_indices.append(i)
 
     if len(keep_indices) == len(paragraphs) or len(keep_indices) == 0:
-        return paragraphs, file_names, pages, paragraph_embeddings, cats
+        return paragraphs, file_names, pages, paragraph_embeddings, cats, rpaths
 
     excluded_paragraphs = len(paragraphs) - len(keep_indices)
-    excluded_files = len(set(file_names) - active_names)
+    kept_set = set(keep_indices)
+    excluded_files = len({rpaths[i] or file_names[i] for i in range(len(file_names)) if i not in kept_set})
     print(
         f"Live filter: excluded {excluded_files} manual(s) ({excluded_paragraphs} paragraphs) "
         f"marked with ignore_/exclude_."
@@ -320,39 +350,97 @@ def filter_active_corpus(
     filtered_files = [file_names[i] for i in keep_indices]
     filtered_pages = [pages[i] for i in keep_indices]
     filtered_cats = [cats[i] for i in keep_indices]
+    filtered_rpaths = [rpaths[i] for i in keep_indices]
     idx_tensor = torch.tensor(keep_indices, dtype=torch.long, device=paragraph_embeddings.device)
     filtered_embeddings = paragraph_embeddings.index_select(0, idx_tensor)
-    return filtered_paragraphs, filtered_files, filtered_pages, filtered_embeddings, filtered_cats
+    return filtered_paragraphs, filtered_files, filtered_pages, filtered_embeddings, filtered_cats, filtered_rpaths
 
 
-def main():
+@dataclass
+class HybridSearchEngine:
+    """Shared initialized Hybrid Search state (ModernBERT + BM25 + corpus metadata)."""
+
+    model: SentenceTransformer
+    paragraphs: list[str]
+    file_names: list[str]
+    rel_paths: list[str]
+    pages: list[int]
+    categories: list[str]
+    paragraph_embeddings: torch.Tensor
+    bm25_index: BM25Index
+    manual_count: int
+    encode_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def load_hybrid_search_engine(device: str | None = None) -> HybridSearchEngine | None:
+    """
+    Shared startup loader for test_search, assistant, web_app, and eval_retrieval.
+    Loads corpus, ModernBERT retriever, cached embeddings, live ignore_/exclude_ filter,
+    and BM25 index.
+    """
     if not os.path.exists(model_path):
-        print(f"Error: Model not found at {model_path}. Did you run train_st.py?")
-        return
+        print(f"Error: Search model not found at {model_path}. Run train_st.py first.")
+        return None
 
     corpus_dataset = load_or_build_corpus()
     if corpus_dataset is None or len(corpus_dataset) == 0:
         print("Error: Search corpus is empty.")
-        return
+        return None
 
-    print(f"Loading search model from {model_path}...")
-    model = SentenceTransformer(model_path)
+    if device is None and os.environ.get("CPU_RETRIEVER", "0") == "1":
+        device = "cpu"
+
+    print(f"Loading ModernBERT search retriever from {model_path}...")
+    model = SentenceTransformer(model_path, device=device)
 
     paragraphs = list(corpus_dataset["paragraph"])
     file_names = list(corpus_dataset["file_name"])
     pages = list(corpus_dataset["page"])
     raw_cats = list(corpus_dataset["category"]) if "category" in corpus_dataset.column_names else None
-    categories = resolve_corpus_categories(file_names, raw_cats)
+    raw_rpaths = list(corpus_dataset["rel_path"]) if "rel_path" in corpus_dataset.column_names else list(file_names)
+    categories = resolve_corpus_categories(file_names, raw_cats, rel_paths=raw_rpaths)
 
     paragraph_embeddings = load_or_compute_embeddings(
         model, paragraphs, file_names=file_names, categories=categories
     )
-    paragraphs, file_names, pages, paragraph_embeddings, categories = filter_active_corpus(
-        paragraphs, file_names, pages, paragraph_embeddings, categories=categories
+    if model.device.type == "cpu":
+        paragraph_embeddings = paragraph_embeddings.cpu()
+
+    paragraphs, file_names, pages, paragraph_embeddings, categories, rel_paths = filter_active_corpus(
+        paragraphs, file_names, pages, paragraph_embeddings, categories=categories, rel_paths=raw_rpaths
     )
 
-    print(f"Building BM25 lexical index for {len(paragraphs)} paragraphs...")
+    active_manuals = iter_active_manual_files(pdf_dir)
+    manual_count = len(active_manuals) if active_manuals else len(set(rel_paths))
+
+    print(f"Building BM25 lexical index over {len(paragraphs)} paragraphs ({manual_count} manuals)...")
     bm25_index = BM25Index(paragraphs, file_names=file_names, categories=categories)
+
+    return HybridSearchEngine(
+        model=model,
+        paragraphs=paragraphs,
+        file_names=file_names,
+        rel_paths=rel_paths,
+        pages=pages,
+        categories=categories,
+        paragraph_embeddings=paragraph_embeddings,
+        bm25_index=bm25_index,
+        manual_count=manual_count,
+    )
+
+
+def main():
+    engine = load_hybrid_search_engine()
+    if engine is None:
+        return
+
+    model = engine.model
+    paragraphs = engine.paragraphs
+    file_names = engine.file_names
+    pages = engine.pages
+    categories = engine.categories
+    paragraph_embeddings = engine.paragraph_embeddings
+    bm25_index = engine.bm25_index
 
     print("\n" + "=" * 60)
     print("🚀 HYBRID SEARCH ENGINE READY (ModernBERT + BM25 RRF)")

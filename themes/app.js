@@ -42,14 +42,23 @@ function escapeHtml(str) {
   }[c]));
 }
 
-function renderMarkdown(raw) {
-  let text = escapeHtml(raw);
+function encodePdfPath(pdfPath) {
+  return String(pdfPath || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+function formatInlineMarkdown(line) {
+  let text = line;
   // Linkify 📄 Source: <filename.pdf> (Page <X>)
   text = text.replace(
     /📄\s*Source:\s*([^\n(]+\.pdf)\s*\(Page\s*(\d+)\)/gi,
     (_, file, page) => {
       const cleanFile = file.trim();
-      const url = '/pdf/' + encodeURIComponent(cleanFile) + '#page=' + page;
+      const url = '/pdf/' + encodePdfPath(cleanFile) + '#page=' + page;
       return `<a class="pdf-link" href="${url}" target="_blank" rel="noopener">📄 ${cleanFile} (Page ${page}) ↗</a>`;
     }
   );
@@ -65,18 +74,85 @@ function renderMarkdown(raw) {
   text = text.replace(/\$([^$\n]+)\$/g, '$1');
   text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   text = text.replace(/`([^`]+)`/g, '<code>$1</code>');
+  return text;
+}
 
-  const lines = text.split('\n');
+function isTableSeparatorRow(line) {
+  const cells = line.replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+function parseTableCells(line) {
+  return line.replace(/^\||\|$/g, '').split('|').map((c) => formatInlineMarkdown(c.trim()));
+}
+
+function renderMarkdown(raw) {
+  const escaped = escapeHtml(raw);
+  const lines = escaped.split('\n');
   let html = '';
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    if (trimmed.startsWith('⚠️')) {
-      html += `<div class="warn-box" role="alert">${trimmed}</div>`;
-    } else {
-      html += `<p>${trimmed}</p>`;
+  let i = 0;
+
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      i++;
+      continue;
     }
+
+    if (trimmed.startsWith('⚠️')) {
+      html += `<div class="warn-box" role="alert">${formatInlineMarkdown(trimmed)}</div>`;
+      i++;
+      continue;
+    }
+
+    // Markdown pipe table
+    if (trimmed.startsWith('|') && trimmed.endsWith('|') && i + 1 < lines.length) {
+      const nextTrimmed = lines[i + 1].trim();
+      if (nextTrimmed.startsWith('|') && nextTrimmed.endsWith('|') && isTableSeparatorRow(nextTrimmed)) {
+        const headers = parseTableCells(trimmed);
+        i += 2;
+        let bodyRows = '';
+        while (i < lines.length) {
+          const rowTrimmed = lines[i].trim();
+          if (!(rowTrimmed.startsWith('|') && rowTrimmed.endsWith('|'))) break;
+          const cells = parseTableCells(rowTrimmed);
+          bodyRows += `<tr>${cells.map((c) => `<td>${c}</td>`).join('')}</tr>`;
+          i++;
+        }
+        const headHtml = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead>`;
+        html += `<div class="md-table-wrap"><table class="md-table">${headHtml}<tbody>${bodyRows}</tbody></table></div>`;
+        continue;
+      }
+    }
+
+    // Unordered bullet list
+    if (/^[-*•]\s+/.test(trimmed)) {
+      let items = '';
+      while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+        const itemText = lines[i].trim().replace(/^[-*•]\s+/, '');
+        items += `<li>${formatInlineMarkdown(itemText)}</li>`;
+        i++;
+      }
+      html += `<ul class="md-list">${items}</ul>`;
+      continue;
+    }
+
+    // Ordered numbered list
+    if (/^\d+[.)]\s+/.test(trimmed)) {
+      let items = '';
+      while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
+        const itemText = lines[i].trim().replace(/^\d+[.)]\s+/, '');
+        items += `<li>${formatInlineMarkdown(itemText)}</li>`;
+        i++;
+      }
+      html += `<ol class="md-list">${items}</ol>`;
+      continue;
+    }
+
+    html += `<p>${formatInlineMarkdown(trimmed)}</p>`;
+    i++;
   }
+
   return html || '<p>...</p>';
 }
 
@@ -85,7 +161,7 @@ function renderCitationsDrawer(hits, turnId) {
   const safeTurnId = escapeHtml(turnId || '');
   let cards = '';
   hits.forEach((h, i) => {
-    const url = '/pdf/' + encodeURIComponent(h.file_name) + '#page=' + h.page;
+    const url = '/pdf/' + encodePdfPath(h.rel_path || h.file_name) + '#page=' + h.page;
     const catBadge = h.category ? `<span class="cite-cat" style="opacity:0.75;font-size:0.85em;margin-right:6px;">[${escapeHtml(h.category)}]</span>` : '';
     cards += `
       <div class="cite-card">
@@ -267,6 +343,11 @@ async function sendMessage() {
       sendBtn.disabled = false;
       return;
     }
+    if (!res.ok || !res.body) {
+      const errBody = await res.json().catch(() => ({}));
+      contentDiv.innerHTML = `<p style="color:#f87171;">${escapeHtml(errBody.error || `Server error (${res.status})`)}</p>`;
+      return;
+    }
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -282,7 +363,12 @@ async function sendMessage() {
 
       for (const part of parts) {
         if (!part.startsWith('data: ')) continue;
-        const payload = JSON.parse(part.slice(6));
+        let payload;
+        try {
+          payload = JSON.parse(part.slice(6));
+        } catch (_parseErr) {
+          continue;
+        }
         if (payload.type === 'meta') {
           updateLockUI(payload.active_device);
           citeContainer.innerHTML = renderCitationsDrawer(payload.citations, payload.turn_id);

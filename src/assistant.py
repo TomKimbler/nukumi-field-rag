@@ -16,16 +16,12 @@ import threading
 import ollama
 import torch
 from sentence_transformers import SentenceTransformer
-from optiDataset import iter_active_pdf_files
+from optiDataset import iter_active_manual_files
 from test_search import (
     BM25Index,
-    filter_active_corpus,
     hybrid_search,
-    load_or_build_corpus,
-    load_or_compute_embeddings,
-    model_path,
+    load_hybrid_search_engine,
     pdf_dir,
-    resolve_corpus_categories,
 )
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -154,6 +150,7 @@ def retrieve_context_hits(
     active_device: str | None = None,
     top_k: int = 4,
     categories: list[str] | None = None,
+    encode_lock: threading.Lock | None = None,
 ) -> list[dict]:
     """
     Run Hybrid Search (ModernBERT + BM25 RRF) and optionally prioritize/filter
@@ -167,6 +164,7 @@ def retrieve_context_hits(
         bm25_index=bm25_index,
         top_k=pool_size,
         candidate_pool=pool_size,
+        encode_lock=encode_lock,
     )
 
     if active_device:
@@ -217,10 +215,10 @@ def format_rag_prompt(
 
 
 def get_manual_count(file_names: list[str]) -> int:
-    """Count active PDF manuals in ./pdfFiles (including subfolders, excluding ignore_/exclude_)."""
-    active_pdfs = iter_active_pdf_files(pdf_dir)
-    if active_pdfs:
-        return len(active_pdfs)
+    """Count active manuals in ./pdfFiles (including subfolders & Docling formats, excluding ignore_/exclude_)."""
+    active_manuals = iter_active_manual_files(pdf_dir)
+    if active_manuals:
+        return len(active_manuals)
     return len(set(file_names))
 
 
@@ -272,39 +270,18 @@ def print_last_citations(
 
 
 def main():
-    if not os.path.exists(model_path):
-        print(f"Error: Search model not found at {model_path}. Run train_st.py first.")
+    engine = load_hybrid_search_engine()
+    if engine is None:
         return
 
-    corpus_dataset = load_or_build_corpus()
-    if corpus_dataset is None or len(corpus_dataset) == 0:
-        print("Error: Search corpus is empty.")
-        return
-
-    # Optional: set CPU_RETRIEVER=1 to run ModernBERT on CPU (~20ms/query) and leave 100% of GPU VRAM for Ollama
-    retriever_device = "cpu" if os.environ.get("CPU_RETRIEVER", "0") == "1" else None
-    print(f"Loading ModernBERT search retriever from {model_path}...")
-    retriever = SentenceTransformer(model_path, device=retriever_device)
-
-    paragraphs = list(corpus_dataset["paragraph"])
-    file_names = list(corpus_dataset["file_name"])
-    pages = list(corpus_dataset["page"])
-    raw_cats = list(corpus_dataset["category"]) if "category" in corpus_dataset.column_names else None
-    categories = resolve_corpus_categories(file_names, raw_cats)
-    manual_count = get_manual_count(file_names)
-
-    paragraph_embeddings = load_or_compute_embeddings(
-        retriever, paragraphs, file_names=file_names, categories=categories
-    )
-    if retriever.device.type == "cpu":
-        paragraph_embeddings = paragraph_embeddings.cpu()
-    paragraphs, file_names, pages, paragraph_embeddings, categories = filter_active_corpus(
-        paragraphs, file_names, pages, paragraph_embeddings, categories=categories
-    )
-    manual_count = get_manual_count(file_names)
-
-    print(f"Building BM25 lexical index over {len(paragraphs)} paragraphs ({manual_count} manuals)...")
-    bm25_index = BM25Index(paragraphs, file_names=file_names, categories=categories)
+    retriever = engine.model
+    paragraphs = engine.paragraphs
+    file_names = engine.file_names
+    pages = engine.pages
+    categories = engine.categories
+    paragraph_embeddings = engine.paragraph_embeddings
+    bm25_index = engine.bm25_index
+    manual_count = engine.manual_count
 
     ollama_model, temperature, num_ctx, system_prompt = load_modelfile_config(modelfile_path)
 

@@ -31,7 +31,6 @@ from sentence_transformers import SentenceTransformer
 from assistant import (
     build_contextual_search_query,
     format_rag_prompt,
-    get_manual_count,
     load_modelfile_config,
     log_feedback,
     modelfile_path,
@@ -41,12 +40,8 @@ from generate_queries import load_domain_config
 from optiDataset import find_active_pdf_path, is_excluded_name, iter_active_pdf_files
 from test_search import (
     BM25Index,
-    filter_active_corpus,
-    load_or_build_corpus,
-    load_or_compute_embeddings,
-    model_path,
+    load_hybrid_search_engine,
     pdf_dir,
-    resolve_corpus_categories,
 )
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -66,9 +61,11 @@ SESSION_TTL_SECONDS = 86400.0  # Prune idle sessions after 24 hours
 MAX_SAVED_TURNS = 25
 
 # Brute-force rate limiting store (keyed by client IP / X-Forwarded-For)
+AUTH_LOCK = threading.Lock()
 AUTH_FAILURES: dict[str, list[float]] = {}
 MAX_FAILURES = 5
 LOCKOUT_SECONDS = 60.0
+PDF_STREAM_CHUNK_BYTES = 65536
 
 
 def load_or_create_session_secret() -> bytes:
@@ -166,6 +163,7 @@ def get_session(session_id: str) -> dict:
 
         if session_id not in SESSIONS:
             SESSIONS[session_id] = {
+                "lock": threading.Lock(),
                 "chat_history": [],
                 "last_user_queries": [],
                 "last_search_query": "",
@@ -186,23 +184,29 @@ ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
   <circle cx="144" cy="48" r="12" fill="#f59e0b"/>
 </svg>"""
 
-MANIFEST_JSON = json.dumps({
-    "name": "Nukumi Field Support",
-    "short_name": "Nukumi",
-    "description": "HVAC & BMS Field Technical Support Assistant",
-    "start_url": "/",
-    "display": "standalone",
-    "background_color": "#0f172a",
-    "theme_color": "#0f172a",
-    "icons": [
-        {
-            "src": "/icon.svg",
-            "sizes": "any",
-            "type": "image/svg+xml",
-            "purpose": "any maskable",
-        }
-    ],
-})
+def build_manifest_json() -> str:
+    """Build PWA manifest dynamically from config.json so custom forks reflect their app_name."""
+    cfg = load_domain_config()
+    app_name = cfg.get("app_name", "Nukumi")
+    app_subtitle = cfg.get("app_subtitle", "Field Support")
+    domain_role = cfg.get("domain_role", "HVAC and BMS controls technician")
+    return json.dumps({
+        "name": f"{app_name} {app_subtitle}".strip(),
+        "short_name": app_name,
+        "description": f"Field Technical Support Assistant for {domain_role}",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#0f172a",
+        "theme_color": "#0f172a",
+        "icons": [
+            {
+                "src": "/icon.svg",
+                "sizes": "any",
+                "type": "image/svg+xml",
+                "purpose": "any maskable",
+            }
+        ],
+    })
 
 
 class FieldSupportHTTPServer(ThreadingHTTPServer):
@@ -219,11 +223,14 @@ class FieldSupportHTTPServer(ThreadingHTTPServer):
         bm25_index: BM25Index,
         manual_count: int,
         access_pin: str,
+        rel_paths: list[str] | None = None,
+        encode_lock: threading.Lock | None = None,
     ):
         super().__init__(server_address, RequestHandlerClass)
         self.retriever = retriever
         self.paragraphs = paragraphs
         self.file_names = file_names
+        self.rel_paths = rel_paths if rel_paths is not None else list(file_names)
         self.pages = pages
         self.categories = categories
         self.paragraph_embeddings = paragraph_embeddings
@@ -231,8 +238,15 @@ class FieldSupportHTTPServer(ThreadingHTTPServer):
         self.manual_count = manual_count
         self.access_pin = access_pin
         self.expected_token = make_auth_token(access_pin)
-        # Cache active PDF paths at startup so HTTP Range requests don't re-walk pdfFiles/
-        self.active_pdf_map = {fname: fpath for fname, fpath in iter_active_pdf_files(pdf_dir)}
+        self.encode_lock = encode_lock if encode_lock is not None else threading.Lock()
+        self.pdf_map_lock = threading.Lock()
+        # Cache active PDF paths by both rel_path (exact) and bare filename (legacy fallback)
+        self.active_pdf_rel_map: dict[str, str] = {}
+        self.active_pdf_map: dict[str, str] = {}
+        for fname, fpath in iter_active_pdf_files(pdf_dir):
+            rel = os.path.relpath(fpath, pdf_dir).replace("\\", "/")
+            self.active_pdf_rel_map[rel] = fpath
+            self.active_pdf_map.setdefault(fname, fpath)
 
 
 class FieldSupportHandler(BaseHTTPRequestHandler):
@@ -240,6 +254,10 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         print(f"[{self.log_date_time_string()}] {self.client_address[0]} {format % args}")
+
+    def _cookie_secure_attr(self) -> str:
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        return "; Secure" if proto == "https" else ""
 
     def _get_client_ip(self) -> str:
         forwarded = self.headers.get("X-Forwarded-For")
@@ -286,6 +304,9 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if int(status) >= 400:
+            self.send_header("Connection", "close")
+            self.close_connection = True
         if extra_headers:
             for k, v in extra_headers:
                 self.send_header(k, v)
@@ -314,10 +335,12 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
         if path == "/":
             sid, is_new = self._get_or_create_session_id()
             session = get_session(sid)
-            preferred_theme = self._get_preferred_theme(query_params, session)
-            active_theme, body = resolve_theme_html(preferred_theme)
-            session["theme"] = active_theme
+            with session["lock"]:
+                preferred_theme = self._get_preferred_theme(query_params, session)
+                active_theme, body = resolve_theme_html(preferred_theme)
+                session["theme"] = active_theme
 
+            secure_attr = self._cookie_secure_attr()
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -325,12 +348,12 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
             if is_new:
                 self.send_header(
                     "Set-Cookie",
-                    f"nukumi_sid={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800",
+                    f"nukumi_sid={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{secure_attr}",
                 )
             if "theme" in query_params:
                 self.send_header(
                     "Set-Cookie",
-                    f"nukumi_theme={active_theme}; Path=/; SameSite=Strict; Max-Age=31536000",
+                    f"nukumi_theme={active_theme}; Path=/; SameSite=Strict; Max-Age=31536000{secure_attr}",
                 )
             self.end_headers()
             self.wfile.write(body)
@@ -352,10 +375,11 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/manifest.json":
-            body = MANIFEST_JSON.encode("utf-8")
+            body = build_manifest_json().encode("utf-8")
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "application/manifest+json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(body)
             return
@@ -377,13 +401,16 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
             session = get_session(sid)
             headers = []
             if is_new:
+                secure_attr = self._cookie_secure_attr()
                 headers.append((
                     "Set-Cookie",
-                    f"nukumi_sid={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800",
+                    f"nukumi_sid={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{secure_attr}",
                 ))
             cfg = load_domain_config()
             available_themes = list_available_themes()
-            preferred = self._get_preferred_theme(query_params, session)
+            with session["lock"]:
+                preferred = self._get_preferred_theme(query_params, session)
+                active_device = session["active_device"]
             valid_ids = {t["id"] for t in available_themes}
             active_theme = preferred if preferred in valid_ids else (available_themes[0]["id"] if available_themes else DEFAULT_THEME)
 
@@ -393,7 +420,7 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
                     "authenticated": True,
                     "app_name": cfg.get("app_name", "Nukumi"),
                     "manual_count": self.server.manual_count,
-                    "active_device": session["active_device"],
+                    "active_device": active_device,
                     "active_theme": active_theme,
                     "themes": available_themes,
                 },
@@ -405,16 +432,29 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
             if not self._is_authenticated():
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Unauthorized"})
                 return
-            raw_name = urllib.parse.unquote(path[len("/pdf/"):])
-            safe_name = os.path.basename(raw_name)
-            if not safe_name.lower().endswith(".pdf") or safe_name != raw_name:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid PDF filename"})
+            raw_target = urllib.parse.unquote(path[len("/pdf/"):]).replace("\\", "/").lstrip("/")
+            parts = [p for p in raw_target.split("/") if p]
+            if (
+                not parts
+                or any(p in (".", "..") or is_excluded_name(p) for p in parts)
+                or not parts[-1].lower().endswith(".pdf")
+            ):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid PDF path"})
                 return
-            full_pdf_path = self.server.active_pdf_map.get(safe_name)
+            normalized_target = "/".join(parts)
+            with self.server.pdf_map_lock:
+                if len(parts) > 1:
+                    full_pdf_path = self.server.active_pdf_rel_map.get(normalized_target)
+                else:
+                    full_pdf_path = self.server.active_pdf_map.get(normalized_target)
             if not full_pdf_path or not os.path.isfile(full_pdf_path):
-                full_pdf_path = find_active_pdf_path(pdf_dir, safe_name)
+                full_pdf_path = find_active_pdf_path(pdf_dir, normalized_target)
                 if full_pdf_path:
-                    self.server.active_pdf_map[safe_name] = full_pdf_path
+                    with self.server.pdf_map_lock:
+                        if len(parts) > 1:
+                            self.server.active_pdf_rel_map[normalized_target] = full_pdf_path
+                        else:
+                            self.server.active_pdf_map[normalized_target] = full_pdf_path
             if not full_pdf_path or not os.path.isfile(full_pdf_path):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "PDF manual not found or excluded"})
                 return
@@ -422,6 +462,15 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+    def _stream_file_range(self, file_obj, remaining: int):
+        """Stream `remaining` bytes from `file_obj` in fixed chunks to avoid loading large PDFs into RAM."""
+        while remaining > 0:
+            chunk = file_obj.read(min(PDF_STREAM_CHUNK_BYTES, remaining))
+            if not chunk:
+                break
+            self.wfile.write(chunk)
+            remaining -= len(chunk)
 
     def _serve_pdf_file(self, full_pdf_path: str):
         """Serve PDF manual with HTTP Range support so mobile/tablet browsers can jump directly to #page=X."""
@@ -444,7 +493,7 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
                     self.end_headers()
                     with open(full_pdf_path, "rb") as f:
                         f.seek(start)
-                        self.wfile.write(f.read(length))
+                        self._stream_file_range(f, length)
                     return
             except Exception:
                 pass
@@ -455,7 +504,7 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(file_size))
         self.end_headers()
         with open(full_pdf_path, "rb") as f:
-            self.wfile.write(f.read())
+            self._stream_file_range(f, file_size)
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -464,9 +513,11 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
         if path == "/api/login":
             client_ip = self._get_client_ip()
             now = time.time()
-            recent_fails = [t for t in AUTH_FAILURES.get(client_ip, []) if now - t < LOCKOUT_SECONDS]
-            AUTH_FAILURES[client_ip] = recent_fails
-            if len(recent_fails) >= MAX_FAILURES:
+            with AUTH_LOCK:
+                recent_fails = [t for t in AUTH_FAILURES.get(client_ip, []) if now - t < LOCKOUT_SECONDS]
+                AUTH_FAILURES[client_ip] = recent_fails
+                is_locked_out = len(recent_fails) >= MAX_FAILURES
+            if is_locked_out:
                 self._send_json(
                     HTTPStatus.TOO_MANY_REQUESTS,
                     {"error": "Too many failed attempts. Wait 60 seconds."},
@@ -476,21 +527,24 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             submitted_pin = str(body.get("pin", "")).strip()
             if hmac.compare_digest(submitted_pin, self.server.access_pin):
-                AUTH_FAILURES.pop(client_ip, None)
+                with AUTH_LOCK:
+                    AUTH_FAILURES.pop(client_ip, None)
                 sid, _ = self._get_or_create_session_id()
+                secure_attr = self._cookie_secure_attr()
                 headers = [
                     (
                         "Set-Cookie",
-                        f"nukumi_auth={self.server.expected_token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000",
+                        f"nukumi_auth={self.server.expected_token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{secure_attr}",
                     ),
                     (
                         "Set-Cookie",
-                        f"nukumi_sid={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800",
+                        f"nukumi_sid={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{secure_attr}",
                     ),
                 ]
                 self._send_json(HTTPStatus.OK, {"ok": True}, extra_headers=headers)
             else:
-                AUTH_FAILURES.setdefault(client_ip, []).append(now)
+                with AUTH_LOCK:
+                    AUTH_FAILURES.setdefault(client_ip, []).append(now)
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid access PIN"})
             return
 
@@ -505,18 +559,20 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             cmd = str(body.get("command", "")).strip()
             cmd_lower = cmd.lower()
-            if cmd_lower in {"reset", "new", "clear"}:
-                session["chat_history"].clear()
-                session["last_user_queries"].clear()
-                session["last_hits"].clear()
-                session["turns"].clear()
-                session["active_device"] = None
-            elif cmd_lower in {"unlock", "unpin"}:
-                session["active_device"] = None
-            elif cmd_lower.startswith("lock "):
-                arg = cmd[5:].strip()
-                session["active_device"] = None if arg.lower() in {"off", "clear", "none"} else arg
-            self._send_json(HTTPStatus.OK, {"active_device": session["active_device"]})
+            with session["lock"]:
+                if cmd_lower in {"reset", "new", "clear"}:
+                    session["chat_history"].clear()
+                    session["last_user_queries"].clear()
+                    session["last_hits"].clear()
+                    session["turns"].clear()
+                    session["active_device"] = None
+                elif cmd_lower in {"unlock", "unpin"}:
+                    session["active_device"] = None
+                elif cmd_lower.startswith("lock "):
+                    arg = cmd[5:].strip()
+                    session["active_device"] = None if arg.lower() in {"off", "clear", "none"} else arg
+                active_device = session["active_device"]
+            self._send_json(HTTPStatus.OK, {"active_device": active_device})
             return
 
         if path == "/api/chat":
@@ -537,23 +593,24 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
                 return
 
             turn_id = str(body.get("turn_id", "")).strip()
-            turn = session.get("turns", {}).get(turn_id) if turn_id else None
-            if turn:
-                hits = turn["hits"]
-                user_query = turn["user_query"]
-                search_query = turn["search_query"]
-                active_device = turn["active_device"]
-            else:
-                hits = session.get("last_hits") or []
-                queries = session.get("last_user_queries") or []
-                if not hits or not queries:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "No recent query to rate"})
-                    return
-                user_query = queries[-1]
-                search_query = session.get("last_search_query") or user_query
-                active_device = session.get("active_device")
-
-            is_formula = bool(turn.get("is_formula")) if turn else False
+            with session["lock"]:
+                turn = session.get("turns", {}).get(turn_id) if turn_id else None
+                if turn:
+                    hits = list(turn["hits"])
+                    user_query = turn["user_query"]
+                    search_query = turn["search_query"]
+                    active_device = turn["active_device"]
+                    is_formula = bool(turn.get("is_formula"))
+                else:
+                    hits = list(session.get("last_hits") or [])
+                    queries = list(session.get("last_user_queries") or [])
+                    if not hits or not queries:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "No recent query to rate"})
+                        return
+                    user_query = queries[-1]
+                    search_query = session.get("last_search_query") or user_query
+                    active_device = session.get("active_device")
+                    is_formula = False
             explicit_excerpt = body.get("explicit_excerpt", False)
             try:
                 idx = int(body.get("excerpt_index", 0))
@@ -609,7 +666,8 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
 
         cmd = user_input.lower()
         if cmd in {"unlock", "unpin"}:
-            session["active_device"] = None
+            with session["lock"]:
+                session["active_device"] = None
             self._send_sse({"type": "meta", "active_device": None, "citations": []})
             self._send_sse({
                 "type": "token",
@@ -620,46 +678,54 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
         if (cmd == "lock" or cmd.startswith("lock ")) and not user_input.endswith("?"):
             arg = user_input[4:].strip()
             if len(arg.split()) <= 5:
-                session["active_device"] = None if not arg or arg.lower() in {"off", "clear", "none"} else arg
-                self._send_sse({"type": "meta", "active_device": session["active_device"], "citations": []})
+                with session["lock"]:
+                    session["active_device"] = None if not arg or arg.lower() in {"off", "clear", "none"} else arg
+                    new_device = session["active_device"]
+                self._send_sse({"type": "meta", "active_device": new_device, "citations": []})
                 msg = (
-                    f"🔒 Locked manual filter to **{session['active_device']}**."
-                    if session["active_device"]
+                    f"🔒 Locked manual filter to **{new_device}**."
+                    if new_device
                     else "🔓 Model lock cleared."
                 )
                 self._send_sse({"type": "token", "text": msg})
                 return
 
         # 1. Contextualize query and retrieve top 4 Hybrid Search hits
-        search_query = build_contextual_search_query(
-            user_input, session["active_device"], session["last_user_queries"]
-        )
-        session["last_search_query"] = search_query
+        with session["lock"]:
+            active_device = session["active_device"]
+            recent_queries = list(session["last_user_queries"])
+            recent_history = list(session["chat_history"][-4:])
+
+        search_query = build_contextual_search_query(user_input, active_device, recent_queries)
         hits = retrieve_context_hits(
             search_query=search_query,
             model=self.server.retriever,
             paragraph_embeddings=self.server.paragraph_embeddings,
             bm25_index=self.server.bm25_index,
             file_names=self.server.file_names,
-            active_device=session["active_device"],
+            active_device=active_device,
             top_k=4,
             categories=self.server.categories,
+            encode_lock=self.server.encode_lock,
         )
-        session["last_hits"] = hits
         turn_id = secrets.token_hex(6)
-        turns = session["turns"]
-        turns[turn_id] = {
-            "user_query": user_input,
-            "search_query": search_query,
-            "active_device": session["active_device"],
-            "hits": hits,
-        }
-        while len(turns) > MAX_SAVED_TURNS:
-            turns.pop(next(iter(turns)))
+        with session["lock"]:
+            session["last_search_query"] = search_query
+            session["last_hits"] = hits
+            turns = session["turns"]
+            turns[turn_id] = {
+                "user_query": user_input,
+                "search_query": search_query,
+                "active_device": active_device,
+                "hits": hits,
+            }
+            while len(turns) > MAX_SAVED_TURNS:
+                turns.pop(next(iter(turns)))
 
         citations_payload = [
             {
                 "file_name": self.server.file_names[h["corpus_id"]],
+                "rel_path": self.server.rel_paths[h["corpus_id"]],
                 "category": self.server.categories[h["corpus_id"]],
                 "page": int(self.server.pages[h["corpus_id"]]),
                 "paragraph": self.server.paragraphs[h["corpus_id"]],
@@ -672,7 +738,7 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
         self._send_sse({
             "type": "meta",
             "turn_id": turn_id,
-            "active_device": session["active_device"],
+            "active_device": active_device,
             "citations": citations_payload,
         })
 
@@ -683,13 +749,13 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
             paragraphs=self.server.paragraphs,
             file_names=self.server.file_names,
             pages=self.server.pages,
-            active_device=session["active_device"],
+            active_device=active_device,
             categories=self.server.categories,
         )
         ollama_model, temperature, num_ctx, system_prompt = load_modelfile_config(modelfile_path)
 
         messages = [{"role": "system", "content": system_prompt}]
-        messages.extend(session["chat_history"][-4:])
+        messages.extend(recent_history)
         messages.append({"role": "user", "content": rag_user_prompt})
 
         reply_parts = []
@@ -711,61 +777,36 @@ class FieldSupportHandler(BaseHTTPRequestHandler):
 
         full_reply = "".join(reply_parts).strip()
         if full_reply:
-            if turn_id in turns:
-                turns[turn_id]["is_formula"] = "Standard Engineering Formula" in full_reply
-            session["chat_history"].append({"role": "user", "content": user_input})
-            session["chat_history"].append({"role": "assistant", "content": full_reply})
-            session["last_user_queries"].append(user_input)
+            with session["lock"]:
+                if turn_id in session["turns"]:
+                    session["turns"][turn_id]["is_formula"] = "Standard Engineering Formula" in full_reply
+                session["chat_history"].append({"role": "user", "content": user_input})
+                session["chat_history"].append({"role": "assistant", "content": full_reply})
+                session["last_user_queries"].append(user_input)
 
 
 def main():
-    if not os.path.exists(model_path):
-        print(f"Error: Search model not found at {model_path}. Run train_st.py first.")
-        return
-
-    corpus_dataset = load_or_build_corpus()
-    if corpus_dataset is None or len(corpus_dataset) == 0:
-        print("Error: Search corpus is empty.")
+    engine = load_hybrid_search_engine()
+    if engine is None:
         return
 
     access_pin = load_or_create_access_pin()
-
-    retriever_device = "cpu" if os.environ.get("CPU_RETRIEVER", "0") == "1" else None
-    print(f"Loading ModernBERT search retriever from {model_path}...")
-    retriever = SentenceTransformer(model_path, device=retriever_device)
-
-    paragraphs = list(corpus_dataset["paragraph"])
-    file_names = list(corpus_dataset["file_name"])
-    pages = list(corpus_dataset["page"])
-    raw_cats = list(corpus_dataset["category"]) if "category" in corpus_dataset.column_names else None
-    categories = resolve_corpus_categories(file_names, raw_cats)
-
-    paragraph_embeddings = load_or_compute_embeddings(
-        retriever, paragraphs, file_names=file_names, categories=categories
-    )
-    if retriever.device.type == "cpu":
-        paragraph_embeddings = paragraph_embeddings.cpu()
-    paragraphs, file_names, pages, paragraph_embeddings, categories = filter_active_corpus(
-        paragraphs, file_names, pages, paragraph_embeddings, categories=categories
-    )
-    manual_count = get_manual_count(file_names)
-
-    print(f"Building BM25 lexical index over {len(paragraphs)} paragraphs ({manual_count} manuals)...")
-    bm25_index = BM25Index(paragraphs, file_names=file_names, categories=categories)
 
     themes = [t["id"] for t in list_available_themes()]
     server = FieldSupportHTTPServer(
         (HOST, PORT),
         FieldSupportHandler,
-        retriever=retriever,
-        paragraphs=paragraphs,
-        file_names=file_names,
-        pages=pages,
-        categories=categories,
-        paragraph_embeddings=paragraph_embeddings,
-        bm25_index=bm25_index,
-        manual_count=manual_count,
+        retriever=engine.model,
+        paragraphs=engine.paragraphs,
+        file_names=engine.file_names,
+        rel_paths=engine.rel_paths,
+        pages=engine.pages,
+        categories=engine.categories,
+        paragraph_embeddings=engine.paragraph_embeddings,
+        bm25_index=engine.bm25_index,
+        manual_count=engine.manual_count,
         access_pin=access_pin,
+        encode_lock=engine.encode_lock,
     )
 
     print("\n" + "=" * 65)

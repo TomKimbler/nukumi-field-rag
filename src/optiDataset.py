@@ -57,11 +57,20 @@ def format_category_from_path(pdf_directory: str, full_path: str) -> str:
     return " > ".join(parts)
 
 
+def build_active_rel_path_category_map(pdf_directory: str) -> dict[str, str]:
+    """Map active manual relative paths (e.g. 'Honeywell/31-00584.pdf') to clean category breadcrumbs."""
+    result: dict[str, str] = {}
+    for _fname, full_path in iter_active_manual_files(pdf_directory):
+        rel_path = os.path.relpath(full_path, pdf_directory).replace("\\", "/")
+        result[rel_path] = format_category_from_path(pdf_directory, full_path)
+    return result
+
+
 def build_active_pdf_category_map(pdf_directory: str) -> dict[str, str]:
-    """Map active PDF filenames to their clean subfolder category breadcrumb."""
+    """Map active manual filenames to their clean subfolder category breadcrumb."""
     return {
         fname: format_category_from_path(pdf_directory, fpath)
-        for fname, fpath in iter_active_pdf_files(pdf_directory)
+        for fname, fpath in iter_active_manual_files(pdf_directory)
     }
 
 
@@ -83,6 +92,15 @@ def iter_active_pdf_files(pdf_directory: str) -> list[tuple[str, str]]:
     for all active PDFs, pruning any subfolder or file starting with `ignore_` or `exclude_`.
     """
     return iter_active_source_files(pdf_directory, extensions=(".pdf",))
+
+
+def iter_active_manual_files(pdf_directory: str) -> list[tuple[str, str]]:
+    """
+    Recursively walk `pdf_directory` and return a sorted list of `(filename, full_path)`
+    for all active manuals across all supported formats (PDF and Docling office formats),
+    pruning any subfolder or file starting with `ignore_`, `exclude_`, or `.`.
+    """
+    return iter_active_source_files(pdf_directory, extensions=DOCLING_SUPPORTED_EXTS)
 
 
 def iter_active_source_files(
@@ -109,15 +127,33 @@ def iter_active_source_files(
     return active_files
 
 
-def find_active_pdf_path(pdf_directory: str, target_filename: str) -> str | None:
+def find_active_pdf_path(pdf_directory: str, target_path: str) -> str | None:
     """
-    Locate `target_filename` inside `pdf_directory` or any of its active (non-excluded)
-    subfolders. Returns None if not found or if located inside an `ignore_`/`exclude_` folder.
+    Locate `target_path` (either a relative path like `Honeywell/foo.pdf` or a bare filename
+    like `foo.pdf`) inside `pdf_directory` or any of its active (non-excluded) subfolders.
+    Returns None if not found, invalid/traversal, or inside an `ignore_`/`exclude_` folder.
     """
-    safe_target = os.path.basename(target_filename)
-    if not safe_target or is_excluded_name(safe_target):
+    if not target_path:
         return None
 
+    normalized = target_path.replace("\\", "/").lstrip("/")
+    parts = [p for p in normalized.split("/") if p]
+    if not parts or any(p in (".", "..") or is_excluded_name(p) for p in parts):
+        return None
+
+    # Exact relative-path match first (disambiguates duplicate filenames across subfolders)
+    if len(parts) > 1:
+        base_real = os.path.realpath(pdf_directory)
+        candidate = os.path.realpath(os.path.join(base_real, *parts))
+        if (
+            candidate.startswith(base_real + os.sep)
+            and os.path.isfile(candidate)
+            and candidate.lower().endswith(".pdf")
+        ):
+            return candidate
+        return None
+
+    safe_target = parts[0]
     for filename, full_path in iter_active_pdf_files(pdf_directory):
         if filename == safe_target:
             return full_path
@@ -201,7 +237,7 @@ def split_into_paragraphs(
         p = p.strip()
         if len(p) < min_chars:
             continue
-        if re.search(r"\.{4,}", p):
+        if re.search(r"\.{5,}", p):
             continue
         numbers = sum(c.isdigit() for c in p)
         if numbers / len(p) > 0.55:
@@ -304,12 +340,12 @@ def split_markdown_into_chunks(
         buf = ""
         if len(text) < min_chars:
             return
-        if re.search(r"\.{4,}", text):
+        if re.search(r"\.{5,}", text):
             return
         chunks.append(text)
 
     for block in raw_blocks:
-        if re.search(r"\.{4,}", block):
+        if re.search(r"\.{5,}", block):
             continue
 
         is_heading = block.startswith("#")
@@ -351,20 +387,27 @@ def split_markdown_into_chunks(
             continue
 
         # Normal prose or bullet list block
+        def _append_or_split_prose(prose_block: str):
+            nonlocal buf
+            candidate = f"{current_heading}\n\n{prose_block}" if current_heading else prose_block
+            if len(candidate) <= max_chars:
+                buf = candidate
+                return
+            heading_overhead = len(current_heading) + 2 if current_heading else 0
+            effective_max = max(min_chars, max_chars - heading_overhead)
+            for sub in _chunk_long_block(prose_block, max_chars=effective_max, overlap_chars=overlap_chars):
+                prefixed = f"{current_heading}\n\n{sub}" if current_heading else sub
+                if len(prefixed) >= min_chars:
+                    chunks.append(prefixed)
+            buf = ""
+
         if not buf:
-            buf = f"{current_heading}\n\n{block}" if current_heading else block
+            _append_or_split_prose(block)
         elif len(buf) + len(block) + 2 <= max_chars:
             buf = f"{buf}\n\n{block}"
         else:
             _flush()
-            if len(block) <= max_chars:
-                buf = f"{current_heading}\n\n{block}" if current_heading else block
-            else:
-                for sub in _chunk_long_block(block, max_chars=max_chars, overlap_chars=overlap_chars):
-                    prefixed = f"{current_heading}\n\n{sub}" if current_heading else sub
-                    if len(prefixed) >= min_chars:
-                        chunks.append(prefixed)
-                buf = ""
+            _append_or_split_prose(block)
 
     _flush()
     return chunks

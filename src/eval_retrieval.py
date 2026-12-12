@@ -16,7 +16,7 @@ import json
 import os
 import sys
 import torch
-from sentence_transformers import SentenceTransformer, util
+from sentence_transformers import util
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.dirname(script_dir)
@@ -24,13 +24,8 @@ if script_dir not in sys.path:
     sys.path.insert(0, script_dir)
 
 from test_search import (
-    BM25Index,
-    filter_active_corpus,
     hybrid_search,
-    load_or_build_corpus,
-    load_or_compute_embeddings,
-    model_path,
-    resolve_corpus_categories,
+    load_hybrid_search_engine,
 )
 
 DEFAULT_EVAL_FILE = os.path.join(project_root, "eval_queries.json")
@@ -109,33 +104,16 @@ def main():
         print("No evaluation cases loaded.")
         return
 
-    if not os.path.exists(model_path):
-        print(f"Error: Model not found at {model_path}. Run train_st.py first.")
+    engine = load_hybrid_search_engine()
+    if engine is None:
         return
 
-    corpus_dataset = load_or_build_corpus()
-    if corpus_dataset is None or len(corpus_dataset) == 0:
-        print("Error: Search corpus is empty.")
-        return
-
-    retriever_device = "cpu" if os.environ.get("CPU_RETRIEVER", "0") == "1" else None
-    model = SentenceTransformer(model_path, device=retriever_device)
-
-    paragraphs = list(corpus_dataset["paragraph"])
-    file_names = list(corpus_dataset["file_name"])
-    pages = list(corpus_dataset["page"])
-    raw_cats = list(corpus_dataset["category"]) if "category" in corpus_dataset.column_names else None
-    categories = resolve_corpus_categories(file_names, raw_cats)
-
-    paragraph_embeddings = load_or_compute_embeddings(
-        model, paragraphs, file_names=file_names, categories=categories
-    )
-    if model.device.type == "cpu":
-        paragraph_embeddings = paragraph_embeddings.cpu()
-    paragraphs, file_names, pages, paragraph_embeddings, categories = filter_active_corpus(
-        paragraphs, file_names, pages, paragraph_embeddings, categories=categories
-    )
-    bm25_index = BM25Index(paragraphs, file_names=file_names, categories=categories)
+    model = engine.model
+    paragraphs = engine.paragraphs
+    file_names = engine.file_names
+    pages = engine.pages
+    paragraph_embeddings = engine.paragraph_embeddings
+    bm25_index = engine.bm25_index
 
     metrics = {
         "semantic": {"r1": 0, "rk": 0, "mrr": 0.0},

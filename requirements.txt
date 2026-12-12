@@ -1,11 +1,10 @@
 accelerate
-cryptography
 datasets
-fonttools
 ollama
-pip
 pypdf
 sentence-transformers
 torch
 tqdm
 transformers
+# Optional: layout-aware PDF/DOCX/XLSX/PPTX extraction with Markdown table preservation
+# docling

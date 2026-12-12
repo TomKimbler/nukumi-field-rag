@@ -11,8 +11,10 @@ from pypdf import PdfReader
 from tqdm import tqdm
 from optiDataset import (
     build_active_pdf_category_map,
+    build_active_rel_path_category_map,
     clean_pdf_text,
     format_category_from_path,
+    iter_active_manual_files,
     iter_active_pdf_files,
     split_into_paragraphs,
 )
@@ -115,26 +117,46 @@ Search Query:"""
 def load_all_paragraphs() -> list[dict[str, str]]:
     """
     Load cleaned paragraphs with their source file_name from search_corpus_dataset or raw PDFs,
-    automatically excluding any PDF inside an `ignore_` or `exclude_` folder.
+    automatically excluding any manual inside an `ignore_` or `exclude_` folder.
     """
-    active_pdfs = iter_active_pdf_files(pdf_dir)
-    active_names = {fname for fname, _ in active_pdfs} if active_pdfs else None
-    live_cat_map = build_active_pdf_category_map(pdf_dir) if active_pdfs else {}
+    active_manuals = iter_active_manual_files(pdf_dir)
+    active_rel_paths = (
+        {os.path.relpath(fpath, pdf_dir).replace("\\", "/") for _fname, fpath in active_manuals}
+        if active_manuals
+        else None
+    )
+    active_names = {fname for fname, _ in active_manuals} if active_manuals else None
+    live_rel_cat_map = build_active_rel_path_category_map(pdf_dir) if active_manuals else {}
+    live_cat_map = build_active_pdf_category_map(pdf_dir) if active_manuals else {}
 
     if os.path.exists(corpus_path):
         print(f"Loading cleaned paragraphs from {corpus_path}...")
         dataset = load_from_disk(corpus_path)
         has_cat = "category" in dataset.column_names
-        return [
-            {
-                "file_name": row["file_name"],
-                "category": live_cat_map.get(row["file_name"], row["category"] if has_cat else ""),
+        has_rel = "rel_path" in dataset.column_names
+        records = []
+        for row in dataset:
+            if len(row["paragraph"]) < 150:
+                continue
+            rel = row["rel_path"] if has_rel else ""
+            fname = row["file_name"]
+            if active_rel_paths is not None:
+                if rel and "/" in rel:
+                    if rel not in active_rel_paths:
+                        continue
+                elif active_names is not None and fname not in active_names:
+                    continue
+            cat = live_rel_cat_map.get(
+                rel, live_cat_map.get(fname, row["category"] if has_cat else "")
+            )
+            records.append({
+                "file_name": fname,
+                "category": cat,
                 "paragraph": row["paragraph"],
-            }
-            for row in dataset
-            if len(row["paragraph"]) >= 150
-            and (active_names is None or row["file_name"] in active_names)
-        ]
+            })
+        return records
+
+    active_pdfs = iter_active_pdf_files(pdf_dir)
 
     print("Extracting and cleaning paragraphs from raw PDFs...")
     if not active_pdfs:
