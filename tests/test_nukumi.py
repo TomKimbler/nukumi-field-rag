@@ -16,6 +16,7 @@ if SRC_DIR not in sys.path:
 
 import optiDataset
 import test_search
+import train_st
 import web_app
 
 
@@ -236,6 +237,66 @@ class TestWebAppSecurityAndStreaming(unittest.TestCase):
         manifest = json.loads(data.decode("utf-8"))
         self.assertIn("short_name", manifest)
         self.assertEqual(manifest["short_name"], "Nukumi")
+
+
+class TestTrainStLoRAAndQLoRA(unittest.TestCase):
+    def test_resolve_training_mode(self):
+        with mock.patch.object(train_st, "_pkg_available", side_effect=lambda name: name == "peft"):
+            self.assertEqual(train_st.resolve_training_mode("auto", cuda_available=True), "lora")
+            self.assertEqual(train_st.resolve_training_mode("full", cuda_available=True), "full")
+            with self.assertRaises(RuntimeError):
+                train_st.resolve_training_mode("qlora", cuda_available=True)
+
+        with mock.patch.object(train_st, "_pkg_available", return_value=False):
+            self.assertEqual(train_st.resolve_training_mode("auto", cuda_available=True), "full")
+            with self.assertRaises(RuntimeError):
+                train_st.resolve_training_mode("lora", cuda_available=True)
+
+        with mock.patch.object(train_st, "_pkg_available", return_value=True):
+            self.assertEqual(train_st.resolve_training_mode("qlora", cuda_available=True), "qlora")
+            with self.assertRaises(RuntimeError):
+                train_st.resolve_training_mode("qlora", cuda_available=False)
+
+    def test_select_precision(self):
+        self.assertEqual(train_st.select_precision(cuda_available=False), (False, False))
+        # Turing (RTX 2070, SM 7.5) uses fp16 rather than emulated bf16
+        self.assertEqual(train_st.select_precision(cuda_available=True, major_cc=7), (True, False))
+
+    def test_lora_and_qlora_configs(self):
+        lora_cfg = train_st.build_lora_config(lora_r=8, lora_alpha=16)
+        self.assertEqual(lora_cfg.r, 8)
+        self.assertEqual(lora_cfg.lora_alpha, 16)
+        self.assertEqual(lora_cfg.target_modules, "all-linear")
+
+        bnb_cfg = train_st.build_qlora_bnb_config(use_bf16=False)
+        self.assertTrue(bnb_cfg.load_in_4bit)
+        self.assertEqual(bnb_cfg.bnb_4bit_quant_type, "nf4")
+        self.assertEqual(bnb_cfg.bnb_4bit_compute_dtype, torch.float16)
+
+    def test_load_training_pairs_weights_feedback_2x_and_skips_formula(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            syn_csv = os.path.join(tmp, "synthetic.csv")
+            fb_csv = os.path.join(tmp, "feedback.csv")
+            with open(syn_csv, "w", encoding="utf-8", newline="") as f:
+                f.write("query,paragraph,file_name,category\n")
+                f.write("How to set baud rate?,Set DIP switch 1 ON.,31-00206.pdf,Honeywell\n")
+            with open(fb_csv, "w", encoding="utf-8", newline="") as f:
+                f.write("timestamp,rating,user_query,search_query,active_device,file_name,page,paragraph,note\n")
+                f.write("2026-12-01,up,Default IP?,Default IP?,,31-00584.pdf,10,Default IP is 192.168.1.160.,\n")
+                f.write("2026-12-01,up,277V amps?,277V amps?,,Standard Engineering Formula,,,\n")
+                f.write("2026-12-01,down,Wrong hit,Wrong hit,,31-00584.pdf,11,Unrelated,missed\n")
+
+            ds, syn_cnt, up_cnt, down_cnt = train_st.load_training_pairs(
+                synthetic_csv=syn_csv,
+                feedback_csv=fb_csv,
+                manuals_dir=os.path.join(tmp, "missing_pdfs"),
+            )
+            self.assertEqual(syn_cnt, 1)
+            self.assertEqual(up_cnt, 1)
+            self.assertEqual(down_cnt, 1)
+            # 1 synthetic + 2x (1 valid 👍 feedback) = 3 total pairs
+            self.assertEqual(len(ds), 3)
+            self.assertIn("[Honeywell | 31-00206]", ds[0]["positive"])
 
 
 if __name__ == "__main__":

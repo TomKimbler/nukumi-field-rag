@@ -72,7 +72,10 @@ python src/generate_queries.py
 ollama stop gemma4:e2b
 
 # Step 4c: Fine-tune the ModernBERT SentenceTransformer on synthetic_queries.csv (+ any 👍 feedback)
-python src/train_st.py
+# Uses GradCache (batch_size=64, mini_batch=8) and auto-enables LoRA when `peft` is installed
+python src/train_st.py                    # auto (LoRA if peft installed, else full)
+# python src/train_st.py --mode qlora     # 4-bit NF4 QLoRA (requires bitsandbytes + CUDA; ideal for larger encoders)
+# python src/train_st.py --mode full      # full-parameter fine-tuning
 ```
 
 ---
@@ -160,7 +163,7 @@ As technicians use the Mobile PWA or CLI in the field:
 | `Modelfile` | Ollama base model, temperature, context window, and safety-first system prompt (hot-reloaded on every query) |
 | `src/optiDataset.py` | Extracts & cleans PDFs from `pdfFiles/` into `search_corpus_dataset/` |
 | `src/generate_queries.py` | Generates synthetic technician training questions (`synthetic_queries.csv`) via Ollama |
-| `src/train_st.py` | Fine-tunes `Alibaba-NLP/gte-modernbert-base` on `synthetic_queries.csv` + `feedback_log.csv` |
+| `src/train_st.py` | Fine-tunes `Alibaba-NLP/gte-modernbert-base` with GradCache + LoRA/QLoRA on `synthetic_queries.csv` + `feedback_log.csv` |
 | `src/test_search.py` | Standalone Hybrid Search CLI (`BM25Index` + ModernBERT RRF + `corpus_embeddings.pt` caching) |
 | `src/assistant.py` | Multi-turn conversational RAG CLI assistant |
 | `src/web_app.py` | Zero-dependency Mobile & Tablet PWA server with PIN auth, streaming SSE, `#page=X` PDF viewer, and live theme loader |

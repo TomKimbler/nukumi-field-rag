@@ -1,10 +1,13 @@
 accelerate
 datasets
 ollama
+peft
 pypdf
 sentence-transformers
 torch
 tqdm
 transformers
+# Optional: 4-bit QLoRA quantization for fine-tuning larger encoders on 8 GB CUDA GPUs (`train_st.py --mode qlora`)
+# bitsandbytes
 # Optional: layout-aware PDF/DOCX/XLSX/PPTX extraction with Markdown table preservation
 # docling
